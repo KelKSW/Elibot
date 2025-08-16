@@ -1,0 +1,1696 @@
+CHAT PAGE****
+
+
+    
+import React, { useState, useEffect, useRef } from "react";
+import { Conversation, UserPreferences, User } from "@/entities/all";
+import { InvokeLLM } from "@/integrations/Core";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Card } from "@/components/ui/card";
+import { Send, Mic, MicOff, Volume2, Heart, Loader2 } from "lucide-react";
+import { motion, AnimatePresence } from "framer-motion";
+import ChatMessage from "../components/chat/ChatMessage";
+import VoiceControls from "../components/chat/VoiceControls";
+import EmergencySupport from "../components/chat/EmergencySupport";
+
+export default function ChatPage() {
+  const [conversations, setConversations] = useState([]);
+  const [currentMessage, setCurrentMessage] = useState("");
+  const [isLoading, setIsLoading] = useState(false);
+  const [userPrefs, setUserPrefs] = useState(null);
+  const [isListening, setIsListening] = useState(false);
+  const [showEmergencySupport, setShowEmergencySupport] = useState(false);
+  const messagesEndRef = useRef(null);
+  const recognition = useRef(null);
+
+  useEffect(() => {
+    loadConversations();
+    loadUserPreferences();
+    initializeSpeechRecognition();
+  }, []);
+
+  useEffect(() => {
+    scrollToBottom();
+  }, [conversations]);
+
+  const scrollToBottom = () => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  };
+
+  const loadConversations = async () => {
+    try {
+      const user = await User.me();
+      const data = await Conversation.filter({ created_by: user.email }, '-created_date', 50);
+      setConversations(data);
+    } catch (error) {
+      console.error("Error loading conversations:", error);
+    }
+  };
+
+  const loadUserPreferences = async () => {
+    try {
+      const user = await User.me();
+      const prefs = await UserPreferences.filter({ created_by: user.email });
+      if (prefs.length > 0) {
+        setUserPrefs(prefs[0]);
+      } else {
+        // Create default preferences
+        const defaultPrefs = await UserPreferences.create({});
+        setUserPrefs(defaultPrefs);
+      }
+    } catch (error) {
+      console.error("Error loading preferences:", error);
+    }
+  };
+
+  const initializeSpeechRecognition = () => {
+    if ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window) {
+      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      recognition.current = new SpeechRecognition();
+      recognition.current.continuous = false;
+      recognition.current.interimResults = false;
+      recognition.current.lang = 'en-US';
+
+      recognition.current.onresult = (event) => {
+        const transcript = event.results[0][0].transcript;
+        setCurrentMessage(transcript);
+        setIsListening(false);
+      };
+
+      recognition.current.onerror = () => {
+        setIsListening(false);
+      };
+
+      recognition.current.onend = () => {
+        setIsListening(false);
+      };
+    }
+  };
+
+  const startListening = () => {
+    if (recognition.current && userPrefs?.voice_enabled) {
+      setIsListening(true);
+      recognition.current.start();
+    }
+  };
+
+  const stopListening = () => {
+    if (recognition.current) {
+      recognition.current.stop();
+      setIsListening(false);
+    }
+  };
+
+  const detectEmotionAndTopic = (message) => {
+    const lowerMessage = message.toLowerCase();
+    
+    const emotionKeywords = {
+      grief: ['miss', 'died', 'death', 'funeral', 'lost', 'goodbye', 'departed', 'mourning'],
+      anxiety: ['worried', 'anxious', 'scared', 'afraid', 'nervous', 'stress', 'panic'],
+      loneliness: ['lonely', 'alone', 'isolated', 'empty', 'abandoned', 'solitude'],
+      gratitude: ['thankful', 'grateful', 'blessed', 'appreciate', 'thank you'],
+      hope: ['hope', 'future', 'tomorrow', 'better', 'healing', 'recovery'],
+      comfort: ['hurt', 'pain', 'suffering', 'difficult', 'hard', 'struggle'],
+      peace: ['peace', 'calm', 'quiet', 'rest', 'tranquil'],
+      guidance: ['lost', 'confused', 'direction', 'path', 'decision', 'choice']
+    };
+
+    for (const [emotion, keywords] of Object.entries(emotionKeywords)) {
+      if (keywords.some(keyword => lowerMessage.includes(keyword))) {
+        return emotion;
+      }
+    }
+    
+    return 'general';
+  };
+
+  const generateResponse = async (message) => {
+    const emotion = detectEmotionAndTopic(message);
+    const translation = userPrefs?.bible_translation || 'NIV';
+    
+    // Check for crisis keywords
+    const crisisKeywords = ['suicide', 'kill myself', 'end it all', 'don\'t want to live'];
+    if (crisisKeywords.some(keyword => message.toLowerCase().includes(keyword))) {
+      setShowEmergencySupport(true);
+      return {
+        response: "I'm deeply concerned about you and want you to know that you're precious and loved. Please reach out to someone who can help right away. Your life has value and meaning.",
+        scripture: "For you created my inmost being; you knit me together in my mother's womb. I praise you because I am fearfully and wonderfully made.",
+        citation: "Psalm 139:13-14 (NIV)",
+        emotion,
+        topic: "crisis_support"
+      };
+    }
+
+    const prompt = `You are EliBot, a compassionate biblical companion for elderly users. A user has shared: "${message}"
+
+Context: The user prefers ${translation} translation and the emotional context seems to be: ${emotion}
+
+Respond with warmth and empathy. If appropriate, include ONE exact biblical verse (never paraphrase or invent). 
+
+Return your response in this exact JSON format:
+{
+  "response": "Your compassionate response here",
+  "scripture": "Exact biblical verse if relevant, or null",
+  "citation": "Book Chapter:Verse (Translation) if scripture provided, or null",
+  "topic": "Brief topic description"
+}
+
+Guidelines:
+- Be warm, respectful, and encouraging
+- Never fabricate or paraphrase scripture
+- Only include scripture if genuinely relevant
+- Keep responses conversational, not preachy
+- Show empathy for their situation`;
+
+    try {
+      const result = await InvokeLLM({
+        prompt,
+        response_json_schema: {
+          type: "object",
+          properties: {
+            response: { type: "string" },
+            scripture: { type: ["string", "null"] },
+            citation: { type: ["string", "null"] },
+            topic: { type: "string" }
+          },
+          required: ["response", "topic"]
+        }
+      });
+
+      return {
+        ...result,
+        emotion
+      };
+    } catch (error) {
+      console.error("Error generating response:", error);
+      return {
+        response: "I'm here with you. Sometimes when I can't find the right words, I remember that God's love for you never fails.",
+        scripture: "The Lord your God is with you, the Mighty Warrior who saves. He will take great delight in you; in his love he will no longer rebuke you, but will rejoice over you with singing.",
+        citation: "Zephaniah 3:17 (NIV)",
+        emotion,
+        topic: "comfort"
+      };
+    }
+  };
+
+  const handleSendMessage = async () => {
+    if (!currentMessage.trim() || isLoading) return;
+
+    const userMessage = currentMessage.trim();
+    setCurrentMessage("");
+    setIsLoading(true);
+
+    try {
+      const responseData = await generateResponse(userMessage);
+      
+      const conversation = await Conversation.create({
+        message: userMessage,
+        response: responseData.response,
+        scripture_referenced: responseData.scripture,
+        scripture_citation: responseData.citation,
+        emotion_detected: responseData.emotion,
+        topic: responseData.topic
+      });
+
+      setConversations(prev => [conversation, ...prev]);
+      
+      // Automatic reading aloud has been removed. User must click the button.
+
+    } catch (error) {
+      console.error("Error sending message:", error);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleKeyPress = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSendMessage();
+    }
+  };
+
+  const speakText = (text) => {
+    if ('speechSynthesis' in window && userPrefs?.voice_enabled) {
+      speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.rate = userPrefs.voice_speed === 'slow' ? 0.7 : userPrefs.voice_speed === 'fast' ? 1.3 : 1;
+      speechSynthesis.speak(utterance);
+    }
+  };
+
+  const fontSizeClass = userPrefs?.font_size === 'extra_large' ? 'font-size-extra-large' : 
+                      userPrefs?.font_size === 'large' ? 'font-size-large' : 'font-size-normal';
+
+  return (
+    <div className={`min-h-screen bg-gradient-to-b from-blue-50 to-white p-4 md:p-8 ${fontSizeClass} ${userPrefs?.high_contrast ? 'high-contrast' : ''}`}>
+      {showEmergencySupport && (
+        <EmergencySupport onClose={() => setShowEmergencySupport(false)} />
+      )}
+      
+      <div className="max-w-4xl mx-auto h-[calc(100vh-2rem)] flex flex-col">
+        <div className="text-center mb-6">
+          <div className="flex items-center justify-center gap-3 mb-2">
+            <Heart className="w-8 h-8 text-blue-500" />
+            <h1 className="text-3xl font-bold text-gray-800">Chat with EliBot</h1>
+          </div>
+          <p className="text-gray-600">Your compassionate biblical companion</p>
+        </div>
+
+        <Card className="flex-1 flex flex-col bg-white/80 backdrop-blur-sm shadow-xl border-0 overflow-hidden">
+          {/* Messages Area */}
+          <div className="flex-1 overflow-y-auto p-6 space-y-6">
+            <AnimatePresence>
+              {conversations.length === 0 ? (
+                <motion.div
+                  initial={{ opacity: 0, y: 20 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="text-center py-12"
+                >
+                  <Heart className="w-16 h-16 text-blue-300 mx-auto mb-4" />
+                  <h3 className="text-xl font-semibold text-gray-700 mb-2">Welcome, dear friend</h3>
+                  <p className="text-gray-500 max-w-md mx-auto">
+                    I'm here to listen and share God's love with you. Feel free to share what's on your heart, 
+                    and I'll do my best to offer comfort and biblical wisdom.
+                  </p>
+                </motion.div>
+              ) : (
+                [...conversations].reverse().map((conv) => (
+                  <ChatMessage
+                    key={conv.id}
+                    conversation={conv}
+                    onSpeak={speakText}
+                    userPrefs={userPrefs}
+                  />
+                ))
+              )}
+            </AnimatePresence>
+            
+            {isLoading && (
+              <motion.div
+                initial={{ opacity: 0, y: 20 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="flex items-center gap-3 text-blue-600"
+              >
+                <Loader2 className="w-5 h-5 animate-spin" />
+                <span>EliBot is typing...</span>
+              </motion.div>
+            )}
+            
+            <div ref={messagesEndRef} />
+          </div>
+
+          {/* Input Area */}
+          <div className="border-t border-blue-100 p-6 bg-gradient-to-r from-blue-50 to-amber-50">
+            <div className="flex gap-3 items-end">
+              <div className="flex-1">
+                <Input
+                  value={currentMessage}
+                  onChange={(e) => setCurrentMessage(e.target.value)}
+                  onKeyDown={handleKeyPress}
+                  placeholder="Share what's on your heart..."
+                  className="text-lg py-3 border-blue-200 focus:border-blue-400 bg-white/80"
+                  disabled={isLoading}
+                />
+              </div>
+              
+              <VoiceControls
+                isListening={isListening}
+                onStartListening={startListening}
+                onStopListening={stopListening}
+                voiceEnabled={userPrefs?.voice_enabled}
+              />
+              
+              <Button
+                onClick={handleSendMessage}
+                disabled={!currentMessage.trim() || isLoading}
+                className="bg-gradient-to-r from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 px-6 py-3 shadow-lg"
+              >
+                <Send className="w-5 h-5" />
+              </Button>
+            </div>
+          </div>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+
+
+SCRIPTURE PAGE***
+
+
+import React, { useState, useEffect } from "react";
+import { UserPreferences, User } from "@/entities/all";
+import { InvokeLLM } from "@/integrations/Core";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Search, Book, Heart, Volume2, Loader2 } from "lucide-react";
+import { motion, AnimatePresence } from "framer-motion";
+
+const topicCategories = {
+  comfort: {
+    title: "Comfort & Peace",
+    icon: "🕊️",
+    keywords: ["comfort", "peace", "rest", "healing", "strength"]
+  },
+  hope: {
+    title: "Hope & Faith", 
+    icon: "✨",
+    keywords: ["hope", "faith", "trust", "future", "promises"]
+  },
+  love: {
+    title: "God's Love",
+    icon: "💝", 
+    keywords: ["love", "beloved", "cherished", "precious"]
+  },
+  guidance: {
+    title: "Wisdom & Guidance",
+    icon: "🧭",
+    keywords: ["wisdom", "guidance", "direction", "path", "decisions"]
+  },
+  gratitude: {
+    title: "Gratitude & Praise",
+    icon: "🙏",
+    keywords: ["thankful", "grateful", "praise", "blessings", "joy"]
+  },
+  protection: {
+    title: "Protection & Safety",
+    icon: "🛡️", 
+    keywords: ["protection", "safety", "refuge", "shelter", "security"]
+  }
+};
+
+export default function ScripturePage() {
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [userPrefs, setUserPrefs] = useState(null);
+  const [selectedCategory, setSelectedCategory] = useState("comfort");
+
+  useEffect(() => {
+    loadUserPreferences();
+  }, []);
+
+  const loadUserPreferences = async () => {
+    try {
+      const user = await User.me();
+      const prefs = await UserPreferences.filter({ created_by: user.email });
+      if (prefs.length > 0) {
+        setUserPrefs(prefs[0]);
+      }
+    } catch (error) {
+      console.error("Error loading preferences:", error);
+    }
+  };
+
+  const searchScripture = async (query) => {
+    if (!query.trim()) return;
+    
+    setIsSearching(true);
+    const translation = userPrefs?.bible_translation || 'NIV';
+    
+    const prompt = `Find 3-5 relevant Bible verses for the topic or feeling: "${query}"
+
+    Requirements:
+    - Use ${translation} translation
+    - Provide exact verses, never paraphrase
+    - Include proper citations (Book Chapter:Verse)
+    - Focus on comfort, hope, and encouragement
+    - Suitable for elderly users seeking spiritual comfort
+    
+    Return in this JSON format:
+    {
+      "verses": [
+        {
+          "text": "exact verse text",
+          "citation": "Book Chapter:Verse (${translation})",
+          "topic": "brief topic description"
+        }
+      ]
+    }`;
+
+    try {
+      const result = await InvokeLLM({
+        prompt,
+        response_json_schema: {
+          type: "object",
+          properties: {
+            verses: {
+              type: "array",
+              items: {
+                type: "object", 
+                properties: {
+                  text: { type: "string" },
+                  citation: { type: "string" },
+                  topic: { type: "string" }
+                },
+                required: ["text", "citation", "topic"]
+              }
+            }
+          },
+          required: ["verses"]
+        }
+      });
+
+      setSearchResults(result.verses || []);
+    } catch (error) {
+      console.error("Error searching scripture:", error);
+      setSearchResults([]);
+    } finally {
+      setIsSearching(false);
+    }
+  };
+
+  const handleSearch = () => {
+    searchScripture(searchQuery);
+  };
+
+  const handleKeyPress = (e) => {
+    if (e.key === 'Enter') {
+      handleSearch();
+    }
+  };
+
+  const searchByCategory = (category) => {
+    const categoryData = topicCategories[category];
+    if (categoryData) {
+      searchScripture(categoryData.keywords.join(" "));
+    }
+  };
+
+  const speakText = (text) => {
+    if ('speechSynthesis' in window && userPrefs?.voice_enabled) {
+      speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.rate = userPrefs?.voice_speed === 'slow' ? 0.7 : userPrefs?.voice_speed === 'fast' ? 1.3 : 1;
+      speechSynthesis.speak(utterance);
+    }
+  };
+
+  const fontSizeClass = userPrefs?.font_size === 'extra_large' ? 'font-size-extra-large' : 
+                      userPrefs?.font_size === 'large' ? 'font-size-large' : 'font-size-normal';
+
+  return (
+    <div className={`min-h-screen bg-gradient-to-b from-amber-50 to-white p-4 md:p-8 ${fontSizeClass} ${userPrefs?.high_contrast ? 'high-contrast' : ''}`}>
+      <div className="max-w-6xl mx-auto">
+        <div className="text-center mb-8">
+          <div className="flex items-center justify-center gap-3 mb-2">
+            <Book className="w-8 h-8 text-amber-600" />
+            <h1 className="text-3xl font-bold text-gray-800">Scripture Library</h1>
+          </div>
+          <p className="text-gray-600">Find comfort and wisdom in God's Word</p>
+        </div>
+
+        <Tabs defaultValue="search" className="space-y-6">
+          <TabsList className="grid w-full grid-cols-2 bg-white shadow-sm">
+            <TabsTrigger value="search" className="text-lg py-3">
+              <Search className="w-5 h-5 mr-2" />
+              Search Scripture
+            </TabsTrigger>
+            <TabsTrigger value="browse" className="text-lg py-3">
+              <Heart className="w-5 h-5 mr-2" />
+              Browse Topics
+            </TabsTrigger>
+          </TabsList>
+
+          <TabsContent value="search" className="space-y-6">
+            <Card className="bg-white/80 backdrop-blur-sm shadow-lg">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2">
+                  <Search className="w-5 h-5" />
+                  Search for Scripture
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="flex gap-3">
+                  <Input
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onKeyDown={handleKeyPress}
+                    placeholder="Search by topic, feeling, or keyword (e.g. 'comfort', 'hope', 'peace')"
+                    className="text-lg py-3 border-amber-200 focus:border-amber-400"
+                  />
+                  <Button
+                    onClick={handleSearch}
+                    disabled={!searchQuery.trim() || isSearching}
+                    className="bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 px-6"
+                  >
+                    {isSearching ? <Loader2 className="w-5 h-5 animate-spin" /> : <Search className="w-5 h-5" />}
+                  </Button>
+                </div>
+              </CardContent>
+            </Card>
+
+            <AnimatePresence>
+              {searchResults.length > 0 && (
+                <motion.div
+                  initial={{ opacity: 0, y: 20 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -20 }}
+                  className="grid gap-4"
+                >
+                  {searchResults.map((verse, index) => (
+                    <Card key={index} className="bg-gradient-to-r from-white to-amber-50 shadow-lg">
+                      <CardContent className="p-6">
+                        <div className="flex items-start gap-4">
+                          <div className="w-12 h-12 bg-amber-100 rounded-full flex items-center justify-center flex-shrink-0">
+                            <Book className="w-6 h-6 text-amber-600" />
+                          </div>
+                          <div className="flex-1 space-y-3">
+                            <p className="text-lg leading-relaxed text-gray-800 italic">
+                              "{verse.text}"
+                            </p>
+                            <p className="font-semibold text-amber-700">
+                              — {verse.citation}
+                            </p>
+                            <div className="flex items-center gap-3">
+                              <span className="text-sm bg-amber-100 text-amber-800 px-3 py-1 rounded-full">
+                                {verse.topic}
+                              </span>
+                              {userPrefs?.voice_enabled && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => speakText(verse.text)}
+                                  className="text-amber-600 hover:text-amber-700"
+                                >
+                                  <Volume2 className="w-4 h-4 mr-1" />
+                                  Read aloud
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  ))}
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </TabsContent>
+
+          <TabsContent value="browse" className="space-y-6">
+            <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {Object.entries(topicCategories).map(([key, category]) => (
+                <Card 
+                  key={key}
+                  className={`cursor-pointer transition-all duration-300 hover:shadow-lg ${
+                    selectedCategory === key ? 'ring-2 ring-amber-400 bg-amber-50' : 'bg-white hover:bg-amber-50'
+                  }`}
+                  onClick={() => {
+                    setSelectedCategory(key);
+                    searchByCategory(key);
+                  }}
+                >
+                  <CardContent className="p-6 text-center">
+                    <div className="text-4xl mb-3">{category.icon}</div>
+                    <h3 className="font-semibold text-lg text-gray-800 mb-2">
+                      {category.title}
+                    </h3>
+                    <p className="text-sm text-gray-600">
+                      {category.keywords.join(', ')}
+                    </p>
+                  </CardContent>
+                </Card>
+              ))}
+            </div>
+
+            <AnimatePresence>
+              {isSearching && (
+                <motion.div
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  className="text-center py-8"
+                >
+                  <Loader2 className="w-8 h-8 animate-spin text-amber-600 mx-auto mb-2" />
+                  <p className="text-gray-600">Finding verses for you...</p>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            <AnimatePresence>
+              {searchResults.length > 0 && !isSearching && (
+                <motion.div
+                  initial={{ opacity: 0, y: 20 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -20 }}
+                  className="grid gap-4"
+                >
+                  {searchResults.map((verse, index) => (
+                    <Card key={index} className="bg-gradient-to-r from-white to-amber-50 shadow-lg">
+                      <CardContent className="p-6">
+                        <div className="flex items-start gap-4">
+                          <div className="w-12 h-12 bg-amber-100 rounded-full flex items-center justify-center flex-shrink-0">
+                            <Book className="w-6 h-6 text-amber-600" />
+                          </div>
+                          <div className="flex-1 space-y-3">
+                            <p className="text-lg leading-relaxed text-gray-800 italic">
+                              "{verse.text}"
+                            </p>
+                            <p className="font-semibold text-amber-700">
+                              — {verse.citation}
+                            </p>
+                            <div className="flex items-center gap-3">
+                              <span className="text-sm bg-amber-100 text-amber-800 px-3 py-1 rounded-full">
+                                {verse.topic}
+                              </span>
+                              {userPrefs?.voice_enabled && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => speakText(verse.text)}
+                                  className="text-amber-600 hover:text-amber-700"
+                                >
+                                  <Volume2 className="w-4 h-4 mr-1" />
+                                  Read aloud
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  ))}
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </TabsContent>
+        </Tabs>
+      </div>
+    </div>
+  );
+}
+
+
+SETTINGS PAGE***
+
+
+import React, { useState, useEffect } from "react";
+import { UserPreferences, User } from "@/entities/all";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { Settings as SettingsIcon, Save, Volume2, Type, Eye, Church } from "lucide-react";
+import { toast } from "sonner";
+
+export default function SettingsPage() {
+  const [preferences, setPreferences] = useState({
+    denomination: "non_denominational",
+    bible_translation: "NIV",
+    font_size: "large",
+    voice_enabled: true,
+    voice_speed: "slow",
+    high_contrast: false
+  });
+  const [isLoading, setIsLoading] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+
+  useEffect(() => {
+    loadPreferences();
+  }, []);
+
+  const loadPreferences = async () => {
+    setIsLoading(true);
+    try {
+      const user = await User.me();
+      const prefs = await UserPreferences.filter({ created_by: user.email });
+      if (prefs.length > 0) {
+        setPreferences(prefs[0]);
+      }
+    } catch (error) {
+      console.error("Error loading preferences:", error);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const savePreferences = async () => {
+    setIsSaving(true);
+    try {
+      const user = await User.me();
+      const existingPrefs = await UserPreferences.filter({ created_by: user.email });
+      
+      if (existingPrefs.length > 0) {
+        await UserPreferences.update(existingPrefs[0].id, preferences);
+      } else {
+        await UserPreferences.create(preferences);
+      }
+      
+      toast.success("Settings saved successfully!");
+      
+      // Apply font size immediately
+      document.documentElement.className = document.documentElement.className.replace(/font-size-\w+/g, '');
+      const fontSizeClass = preferences.font_size === 'extra_large' ? 'font-size-extra-large' : 
+                           preferences.font_size === 'large' ? 'font-size-large' : 'font-size-normal';
+      document.documentElement.classList.add(fontSizeClass);
+      
+    } catch (error) {
+      console.error("Error saving preferences:", error);
+      toast.error("Failed to save settings. Please try again.");
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const testVoice = () => {
+    if ('speechSynthesis' in window && preferences.voice_enabled) {
+      const utterance = new SpeechSynthesisUtterance("This is how EliBot will sound when reading scripture to you.");
+      utterance.rate = preferences.voice_speed === 'slow' ? 0.7 : preferences.voice_speed === 'fast' ? 1.3 : 1;
+      speechSynthesis.speak(utterance);
+    }
+  };
+
+  const updatePreference = (key, value) => {
+    setPreferences(prev => ({ ...prev, [key]: value }));
+  };
+
+  const fontSizeClass = preferences.font_size === 'extra_large' ? 'font-size-extra-large' : 
+                      preferences.font_size === 'large' ? 'font-size-large' : 'font-size-normal';
+
+  return (
+    <div className={`min-h-screen bg-gradient-to-b from-green-50 to-white p-4 md:p-8 ${fontSizeClass} ${preferences.high_contrast ? 'high-contrast' : ''}`}>
+      <div className="max-w-3xl mx-auto">
+        <div className="text-center mb-8">
+          <div className="flex items-center justify-center gap-3 mb-2">
+            <SettingsIcon className="w-8 h-8 text-green-600" />
+            <h1 className="text-3xl font-bold text-gray-800">Settings</h1>
+          </div>
+          <p className="text-gray-600">Customize your EliBot experience</p>
+        </div>
+
+        <div className="space-y-6">
+          {/* Faith Preferences */}
+          <Card className="bg-white/80 backdrop-blur-sm shadow-lg">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Church className="w-5 h-5 text-green-600" />
+                Faith & Scripture Preferences
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-6">
+              <div className="space-y-2">
+                <Label htmlFor="denomination">Denomination</Label>
+                <Select
+                  value={preferences.denomination}
+                  onValueChange={(value) => updatePreference('denomination', value)}
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="Select denomination" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="protestant">Protestant</SelectItem>
+                    <SelectItem value="catholic">Catholic</SelectItem>
+                    <SelectItem value="orthodox">Orthodox</SelectItem>
+                    <SelectItem value="non_denominational">Non-denominational</SelectItem>
+                    <SelectItem value="other">Other</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-sm text-gray-500">
+                  This helps EliBot provide appropriate references and context
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="translation">Preferred Bible Translation</Label>
+                <Select
+                  value={preferences.bible_translation}
+                  onValueChange={(value) => updatePreference('bible_translation', value)}
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="Select translation" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="KJV">King James Version (KJV)</SelectItem>
+                    <SelectItem value="NIV">New International Version (NIV)</SelectItem>
+                    <SelectItem value="ESV">English Standard Version (ESV)</SelectItem>
+                    <SelectItem value="NASB">New American Standard Bible (NASB)</SelectItem>
+                    <SelectItem value="NLT">New Living Translation (NLT)</SelectItem>
+                    <SelectItem value="NKJV">New King James Version (NKJV)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* Accessibility Preferences */}
+          <Card className="bg-white/80 backdrop-blur-sm shadow-lg">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Eye className="w-5 h-5 text-green-600" />
+                Accessibility & Display
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-6">
+              <div className="space-y-2">
+                <Label htmlFor="font_size">Text Size</Label>
+                <Select
+                  value={preferences.font_size}
+                  onValueChange={(value) => updatePreference('font_size', value)}
+                >
+                  <SelectTrigger>
+                    <SelectValue placeholder="Select text size" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="normal">Normal</SelectItem>
+                    <SelectItem value="large">Large (Recommended)</SelectItem>
+                    <SelectItem value="extra_large">Extra Large</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <div className="space-y-0.5">
+                  <Label htmlFor="high_contrast">High Contrast Mode</Label>
+                  <p className="text-sm text-gray-500">
+                    Improves visibility for users with vision difficulties
+                  </p>
+                </div>
+                <Switch
+                  id="high_contrast"
+                  checked={preferences.high_contrast}
+                  onCheckedChange={(checked) => updatePreference('high_contrast', checked)}
+                />
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* Voice Preferences */}
+          <Card className="bg-white/80 backdrop-blur-sm shadow-lg">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Volume2 className="w-5 h-5 text-green-600" />
+                Voice & Audio
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-6">
+              <div className="flex items-center justify-between">
+                <div className="space-y-0.5">
+                  <Label htmlFor="voice_enabled">Enable Voice Features</Label>
+                  <p className="text-sm text-gray-500">
+                    Allow EliBot to read responses and scripture aloud
+                  </p>
+                </div>
+                <Switch
+                  id="voice_enabled"
+                  checked={preferences.voice_enabled}
+                  onCheckedChange={(checked) => updatePreference('voice_enabled', checked)}
+                />
+              </div>
+
+              {preferences.voice_enabled && (
+                <>
+                  <div className="space-y-2">
+                    <Label htmlFor="voice_speed">Reading Speed</Label>
+                    <Select
+                      value={preferences.voice_speed}
+                      onValueChange={(value) => updatePreference('voice_speed', value)}
+                    >
+                      <SelectTrigger>
+                        <SelectValue placeholder="Select speed" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="slow">Slow (Recommended)</SelectItem>
+                        <SelectItem value="normal">Normal</SelectItem>
+                        <SelectItem value="fast">Fast</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <Button
+                    variant="outline"
+                    onClick={testVoice}
+                    className="w-full"
+                  >
+                    <Volume2 className="w-4 h-4 mr-2" />
+                    Test Voice Settings
+                  </Button>
+                </>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* Save Button */}
+          <div className="flex justify-end">
+            <Button
+              onClick={savePreferences}
+              disabled={isSaving}
+              className="bg-gradient-to-r from-green-500 to-green-600 hover:from-green-600 hover:to-green-700 px-8 py-3 text-lg"
+            >
+              {isSaving ? (
+                <>
+                  <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-white mr-2" />
+                  Saving...
+                </>
+              ) : (
+                <>
+                  <Save className="w-5 h-5 mr-2" />
+                  Save Settings
+                </>
+              )}
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+DONATE PAGE****
+
+
+import React from 'react';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Button } from '@/components/ui/button';
+import { Coffee, Heart } from 'lucide-react';
+import { motion } from 'framer-motion';
+
+export default function DonatePage() {
+  const donateLink = "https://www.buymeacoffee.com/kelkw";
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-rose-50 to-white p-4 md:p-8">
+      <div className="max-w-3xl mx-auto">
+        <motion.div
+          initial={{ opacity: 0, y: 20 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.5 }}
+        >
+          <Card className="bg-white/80 backdrop-blur-sm shadow-xl text-center">
+            <CardHeader>
+              <div className="w-20 h-20 bg-gradient-to-br from-rose-400 to-rose-500 rounded-full flex items-center justify-center mx-auto mb-4 shadow-lg">
+                <Heart className="w-10 h-10 text-white" />
+              </div>
+              <CardTitle className="text-3xl font-bold text-gray-800">
+                Support EliBot's Mission
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-6 p-8">
+              <p className="text-lg text-gray-600 leading-relaxed">
+                EliBot is a labor of love, created to bring comfort, hope, and the wisdom of scripture to those who need it most. Your support helps us keep this service free, accessible, and continuously improving for our cherished community.
+              </p>
+              <p className="text-gray-600">
+                If EliBot has been a blessing to you, please consider making a small donation. Every contribution, no matter the size, helps us cover server costs, development, and expand our reach.
+              </p>
+              <div className="pt-4">
+                <a href={donateLink} target="_blank" rel="noopener noreferrer">
+                  <Button
+                    size="lg"
+                    className="bg-gradient-to-r from-rose-500 to-rose-600 hover:from-rose-600 hover:to-rose-700 text-white text-xl px-12 py-8 rounded-full shadow-lg transition-transform hover:scale-105"
+                  >
+                    <Coffee className="w-6 h-6 mr-3" />
+                    Buy a Coffee for EliBot
+                  </Button>
+                </a>
+              </div>
+              <p className="text-sm text-gray-500 pt-4">
+                Thank you for your generosity and for being a part of this journey. May you be blessed abundantly.
+              </p>
+            </CardContent>
+          </Card>
+        </motion.div>
+      </div>
+    </div>
+  );
+}
+
+
+
+HISTORY PAGE****
+
+
+import React, { useState, useEffect } from 'react';
+import { Conversation, User, UserPreferences } from '@/entities/all';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { History as HistoryIcon, Search, User as UserIcon, Heart, Quote, Loader2 } from 'lucide-react';
+import { format } from 'date-fns';
+import { motion, AnimatePresence } from 'framer-motion';
+
+const emotionFilters = ["all", "comfort", "grief", "anxiety", "gratitude", "loneliness", "hope", "guidance", "peace"];
+
+export default function HistoryPage() {
+  const [conversations, setConversations] = useState([]);
+  const [filteredConversations, setFilteredConversations] = useState([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [selectedEmotion, setSelectedEmotion] = useState('all');
+  const [userPrefs, setUserPrefs] = useState(null);
+
+  useEffect(() => {
+    loadData();
+  }, []);
+
+  useEffect(() => {
+    filterConversations();
+  }, [searchTerm, selectedEmotion, conversations]);
+
+  const loadData = async () => {
+    setIsLoading(true);
+    try {
+      const user = await User.me();
+      const [convos, prefs] = await Promise.all([
+        Conversation.filter({ created_by: user.email }, '-created_date'),
+        UserPreferences.filter({ created_by: user.email }),
+      ]);
+      setConversations(convos);
+      if (prefs.length > 0) {
+        setUserPrefs(prefs[0]);
+      }
+    } catch (error) {
+      console.error("Error loading history:", error);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const filterConversations = () => {
+    let tempConversations = [...conversations];
+
+    if (selectedEmotion !== 'all') {
+      tempConversations = tempConversations.filter(c => c.emotion_detected === selectedEmotion);
+    }
+
+    if (searchTerm) {
+      const lowerSearchTerm = searchTerm.toLowerCase();
+      tempConversations = tempConversations.filter(c =>
+        c.message.toLowerCase().includes(lowerSearchTerm) ||
+        c.response.toLowerCase().includes(lowerSearchTerm) ||
+        (c.scripture_referenced && c.scripture_referenced.toLowerCase().includes(lowerSearchTerm))
+      );
+    }
+
+    setFilteredConversations(tempConversations);
+  };
+
+  const fontSizeClass = userPrefs?.font_size === 'extra_large' ? 'font-size-extra-large' : 
+                      userPrefs?.font_size === 'large' ? 'font-size-large' : 'font-size-normal';
+
+  return (
+    <div className={`min-h-screen bg-gradient-to-b from-indigo-50 to-white p-4 md:p-8 ${fontSizeClass} ${userPrefs?.high_contrast ? 'high-contrast' : ''}`}>
+      <div className="max-w-5xl mx-auto">
+        <div className="text-center mb-8">
+          <div className="flex items-center justify-center gap-3 mb-2">
+            <HistoryIcon className="w-8 h-8 text-indigo-600" />
+            <h1 className="text-3xl font-bold text-gray-800">Conversation History</h1>
+          </div>
+          <p className="text-gray-600">Review your past conversations with EliBot</p>
+        </div>
+
+        <Card className="bg-white/80 backdrop-blur-sm shadow-lg mb-6">
+          <CardContent className="p-4 flex flex-col md:flex-row gap-4">
+            <div className="flex-1 relative">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-400" />
+              <Input
+                placeholder="Search conversations..."
+                value={searchTerm}
+                onChange={e => setSearchTerm(e.target.value)}
+                className="pl-10 text-lg"
+              />
+            </div>
+            <Select value={selectedEmotion} onValueChange={setSelectedEmotion}>
+              <SelectTrigger className="w-full md:w-[200px] text-lg">
+                <SelectValue placeholder="Filter by emotion" />
+              </SelectTrigger>
+              <SelectContent>
+                {emotionFilters.map(emotion => (
+                  <SelectItem key={emotion} value={emotion} className="capitalize">
+                    {emotion}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </CardContent>
+        </Card>
+
+        {isLoading ? (
+          <div className="text-center py-12">
+            <Loader2 className="w-8 h-8 animate-spin text-indigo-600 mx-auto" />
+            <p className="mt-2 text-gray-600">Loading your history...</p>
+          </div>
+        ) : filteredConversations.length > 0 ? (
+          <div className="space-y-6">
+            <AnimatePresence>
+              {filteredConversations.map(conv => (
+                <motion.div
+                  key={conv.id}
+                  layout
+                  initial={{ opacity: 0, y: 20 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0 }}
+                >
+                  <Card className="overflow-hidden shadow-md">
+                    <CardHeader className="bg-indigo-50 p-4 border-b border-indigo-200">
+                      <CardTitle className="text-sm text-indigo-800 font-medium">
+                        {format(new Date(conv.created_date), "MMMM d, yyyy 'at' h:mm a")}
+                      </CardTitle>
+                    </CardHeader>
+                    <CardContent className="p-6 space-y-4">
+                      {/* User Message */}
+                      <div className="flex items-start gap-3">
+                        <div className="w-8 h-8 bg-blue-500 rounded-full flex items-center justify-center flex-shrink-0 text-white">
+                          <UserIcon className="w-4 h-4" />
+                        </div>
+                        <p className="flex-1 bg-blue-50 p-3 rounded-lg text-gray-800">{conv.message}</p>
+                      </div>
+
+                      {/* EliBot Response */}
+                      <div className="flex items-start gap-3">
+                        <div className="w-8 h-8 bg-gradient-to-br from-blue-500 to-blue-600 rounded-full flex items-center justify-center flex-shrink-0 text-white">
+                          <Heart className="w-4 h-4" />
+                        </div>
+                        <div className="flex-1 space-y-3">
+                          <p className="bg-gray-50 p-3 rounded-lg text-gray-800">{conv.response}</p>
+                          {conv.scripture_referenced && (
+                            <div className="border-l-4 border-amber-400 bg-amber-50 p-3 rounded-r-lg">
+                              <p className="italic text-amber-900">"{conv.scripture_referenced}"</p>
+                              <p className="text-sm font-semibold text-amber-800 mt-1">— {conv.scripture_citation}</p>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </CardContent>
+                  </Card>
+                </motion.div>
+              ))}
+            </AnimatePresence>
+          </div>
+        ) : (
+          <div className="text-center py-20">
+            <HistoryIcon className="w-16 h-16 text-gray-300 mx-auto" />
+            <h3 className="mt-4 text-xl font-semibold text-gray-700">No Conversations Found</h3>
+            <p className="mt-1 text-gray-500">
+              {conversations.length === 0 ? "You haven't started a conversation yet." : "Your search or filter returned no results."}
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+
+COMPONENTS
+CHAT***
+
+import React from "react";
+import { motion } from "framer-motion";
+import { Card } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Volume2, User, Heart, Quote } from "lucide-react";
+import { format } from "date-fns";
+
+export default function ChatMessage({ conversation, onSpeak, userPrefs }) {
+  const emotionColors = {
+    grief: "bg-purple-50 border-purple-200",
+    anxiety: "bg-orange-50 border-orange-200", 
+    loneliness: "bg-indigo-50 border-indigo-200",
+    gratitude: "bg-green-50 border-green-200",
+    hope: "bg-blue-50 border-blue-200",
+    comfort: "bg-rose-50 border-rose-200",
+    peace: "bg-teal-50 border-teal-200",
+    guidance: "bg-amber-50 border-amber-200",
+    general: "bg-gray-50 border-gray-200"
+  };
+
+  const emotionIcons = {
+    grief: "💜",
+    anxiety: "🧡", 
+    loneliness: "💙",
+    gratitude: "💚",
+    hope: "✨",
+    comfort: "🤗",
+    peace: "🕊️",
+    guidance: "🧭",
+    general: "💝"
+  };
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 20 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.3 }}
+      className="space-y-4"
+    >
+      {/* User Message */}
+      <div className="flex justify-end">
+        <Card className="max-w-md bg-blue-500 text-white p-4 shadow-lg">
+          <div className="flex items-start gap-3">
+            <div className="w-8 h-8 bg-white/20 rounded-full flex items-center justify-center flex-shrink-0">
+              <User className="w-4 h-4" />
+            </div>
+            <div className="flex-1">
+              <p className="leading-relaxed">{conversation.message}</p>
+              <p className="text-xs text-blue-100 mt-2">
+                {format(new Date(conversation.created_date), "MMM d, h:mm a")}
+              </p>
+            </div>
+          </div>
+        </Card>
+      </div>
+
+      {/* EliBot Response */}
+      <div className="flex justify-start">
+        <Card className={`max-w-2xl p-6 shadow-lg ${emotionColors[conversation.emotion_detected] || emotionColors.general}`}>
+          <div className="flex items-start gap-4">
+            <div className="w-10 h-10 bg-gradient-to-br from-blue-500 to-blue-600 rounded-full flex items-center justify-center flex-shrink-0">
+              <Heart className="w-5 h-5 text-white" />
+            </div>
+            <div className="flex-1 space-y-4">
+              <div className="flex items-center gap-2 text-sm text-gray-600">
+                <span>{emotionIcons[conversation.emotion_detected] || "💝"}</span>
+                <span className="font-medium">EliBot</span>
+                {conversation.topic && (
+                  <span className="text-xs bg-white/60 px-2 py-1 rounded-full">
+                    {conversation.topic}
+                  </span>
+                )}
+              </div>
+              
+              <p className="leading-relaxed text-gray-800">
+                {conversation.response}
+              </p>
+
+              {conversation.scripture_referenced && (
+                <div className="bg-white/60 rounded-lg p-4 border-l-4 border-amber-400">
+                  <div className="flex items-start gap-3">
+                    <Quote className="w-5 h-5 text-amber-600 flex-shrink-0 mt-1" />
+                    <div>
+                      <p className="italic text-gray-700 leading-relaxed">
+                        "{conversation.scripture_referenced}"
+                      </p>
+                      {conversation.scripture_citation && (
+                        <p className="text-sm font-medium text-amber-700 mt-2">
+                          — {conversation.scripture_citation}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center gap-2">
+                {userPrefs?.voice_enabled && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => onSpeak(conversation.response + (conversation.scripture_referenced ? ". " + conversation.scripture_referenced : ""))}
+                    className="text-gray-600 hover:text-blue-600"
+                  >
+                    <Volume2 className="w-4 h-4 mr-1" />
+                    Read aloud
+                  </Button>
+                )}
+                <span className="text-xs text-gray-500 ml-auto">
+                  {format(new Date(conversation.created_date), "h:mm a")}
+                </span>
+              </div>
+            </div>
+          </div>
+        </Card>
+      </div>
+    </motion.div>
+  );
+}
+
+VOICE CONTROLS***
+
+import React from "react";
+import { Button } from "@/components/ui/button";
+import { Mic, MicOff } from "lucide-react";
+import { motion } from "framer-motion";
+
+export default function VoiceControls({ isListening, onStartListening, onStopListening, voiceEnabled }) {
+  if (!voiceEnabled) return null;
+
+  return (
+    <Button
+      variant="outline"
+      size="icon"
+      onClick={isListening ? onStopListening : onStartListening}
+      className={`relative ${isListening ? 'bg-red-50 border-red-200 text-red-600' : 'border-blue-200 hover:bg-blue-50'}`}
+    >
+      {isListening ? (
+        <>
+          <motion.div
+            animate={{ scale: [1, 1.2, 1] }}
+            transition={{ repeat: Infinity, duration: 1 }}
+            className="absolute inset-0 bg-red-400 rounded-md opacity-20"
+          />
+          <MicOff className="w-5 h-5" />
+        </>
+      ) : (
+        <Mic className="w-5 h-5" />
+      )}
+    </Button>
+  );
+}
+
+
+EMERGENCY SUPPORT***
+
+import React from "react";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Phone, MessageCircle, Heart, X } from "lucide-react";
+import { motion } from "framer-motion";
+
+export default function EmergencySupport({ onClose }) {
+  return (
+    <motion.div
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"
+    >
+      <motion.div
+        initial={{ scale: 0.9, opacity: 0 }}
+        animate={{ scale: 1, opacity: 1 }}
+        exit={{ scale: 0.9, opacity: 0 }}
+      >
+        <Card className="max-w-md bg-white shadow-2xl">
+          <CardHeader className="text-center relative">
+            <Button 
+              variant="ghost" 
+              size="icon" 
+              onClick={onClose}
+              className="absolute right-2 top-2"
+            >
+              <X className="w-4 h-4" />
+            </Button>
+            <div className="w-16 h-16 bg-red-100 rounded-full flex items-center justify-center mx-auto mb-4">
+              <Heart className="w-8 h-8 text-red-500" />
+            </div>
+            <CardTitle className="text-xl text-gray-800">
+              You Are Not Alone
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <p className="text-gray-600 text-center">
+              Your life has incredible value. Please reach out to someone who can help right away:
+            </p>
+            
+            <div className="space-y-3">
+              <Button 
+                className="w-full bg-red-500 hover:bg-red-600 text-white py-3 text-lg"
+                onClick={() => window.open('tel:988', '_blank')}
+              >
+                <Phone className="w-5 h-5 mr-2" />
+                Call 988 - Suicide & Crisis Lifeline
+              </Button>
+              
+              <Button 
+                variant="outline"
+                className="w-full py-3"
+                onClick={() => window.open('https://suicidepreventionlifeline.org/chat/', '_blank')}
+              >
+                <MessageCircle className="w-5 h-5 mr-2" />
+                Chat Online
+              </Button>
+            </div>
+
+            <div className="bg-blue-50 p-4 rounded-lg mt-4">
+              <p className="text-sm text-blue-800 italic text-center">
+                "For I know the plans I have for you," declares the Lord, "plans to prosper you and not to harm you, to give you hope and a future."
+              </p>
+              <p className="text-xs text-blue-600 text-center mt-1">— Jeremiah 29:11</p>
+            </div>
+          </CardContent>
+        </Card>
+      </motion.div>
+    </motion.div>
+  );
+}
+
+
+ENTITIES
+CONVERSATION***
+
+
+{
+  "name": "Conversation",
+  "type": "object",
+  "properties": {
+    "message": {
+      "type": "string",
+      "description": "User's message"
+    },
+    "response": {
+      "type": "string",
+      "description": "EliBot's response"
+    },
+    "scripture_referenced": {
+      "type": "string",
+      "description": "Bible verse referenced if any"
+    },
+    "scripture_citation": {
+      "type": "string",
+      "description": "Full citation (book chapter:verse translation)"
+    },
+    "emotion_detected": {
+      "type": "string",
+      "enum": [
+        "comfort",
+        "grief",
+        "anxiety",
+        "gratitude",
+        "loneliness",
+        "hope",
+        "guidance",
+        "peace",
+        "general"
+      ],
+      "description": "Emotional context detected"
+    },
+    "topic": {
+      "type": "string",
+      "description": "Topic or theme of the conversation"
+    }
+  },
+  "required": [
+    "message",
+    "response"
+  ]
+}
+
+
+USER PREFERENCES****
+
+
+
+{
+  "name": "UserPreferences",
+  "type": "object",
+  "properties": {
+    "denomination": {
+      "type": "string",
+      "enum": [
+        "protestant",
+        "catholic",
+        "orthodox",
+        "non_denominational",
+        "other"
+      ],
+      "default": "non_denominational",
+      "description": "User's denomination preference"
+    },
+    "bible_translation": {
+      "type": "string",
+      "enum": [
+        "KJV",
+        "NIV",
+        "ESV",
+        "NASB",
+        "NLT",
+        "NKJV"
+      ],
+      "default": "NIV",
+      "description": "Preferred Bible translation"
+    },
+    "font_size": {
+      "type": "string",
+      "enum": [
+        "normal",
+        "large",
+        "extra_large"
+      ],
+      "default": "large",
+      "description": "Text size preference"
+    },
+    "voice_enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Enable voice features"
+    },
+    "voice_speed": {
+      "type": "string",
+      "enum": [
+        "slow",
+        "normal",
+        "fast"
+      ],
+      "default": "slow",
+      "description": "Voice reading speed"
+    },
+    "high_contrast": {
+      "type": "boolean",
+      "default": false,
+      "description": "Enable high contrast mode"
+    }
+  },
+  "required": []
+}
+
+
+
+LAYOUT.JS***
+
+
+
+import React from "react";
+import { Link, useLocation } from "react-router-dom";
+import { createPageUrl } from "@/utils";
+import { MessageCircle, Settings, Book, Heart, History, Coffee } from "lucide-react";
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarHeader,
+  SidebarFooter,
+  SidebarProvider,
+  SidebarTrigger,
+} from "@/components/ui/sidebar";
+
+const navigationItems = [
+  {
+    title: "Chat with EliBot",
+    url: createPageUrl("Chat"),
+    icon: MessageCircle,
+  },
+  {
+    title: "Chat History",
+    url: createPageUrl("History"),
+    icon: History,
+  },
+  {
+    title: "Scripture Library",
+    url: createPageUrl("Scripture"),
+    icon: Book,
+  },
+  {
+    title: "Settings",
+    url: createPageUrl("Settings"),
+    icon: Settings,
+  },
+  {
+    title: "Support Us",
+    url: createPageUrl("Donate"),
+    icon: Coffee,
+  },
+];
+
+export default function Layout({ children, currentPageName }) {
+  const location = useLocation();
+
+  return (
+    <SidebarProvider>
+      <div className="min-h-screen flex w-full bg-gradient-to-br from-blue-50 via-white to-amber-50">
+        <style>
+          {`
+            :root {
+              --primary-blue: #3b82f6;
+              --warm-gold: #f59e0b;
+              --soft-gray: #6b7280;
+              --comfort-blue: #dbeafe;
+              --gentle-amber: #fef3c7;
+            }
+            
+            .font-size-normal { font-size: 16px; }
+            .font-size-large { font-size: 20px; }
+            .font-size-extra-large { font-size: 24px; }
+            
+            .high-contrast {
+              --tw-bg-opacity: 1;
+              background-color: rgb(0 0 0 / var(--tw-bg-opacity));
+              --tw-text-opacity: 1;
+              color: rgb(255 255 255 / var(--tw-text-opacity));
+            }
+          `}
+        </style>
+        
+        <Sidebar className="border-r border-blue-100 bg-white/80 backdrop-blur-sm">
+          <SidebarHeader className="border-b border-blue-100 p-6">
+            <div className="flex items-center gap-3">
+              <div className="w-12 h-12 bg-gradient-to-br from-blue-500 to-blue-600 rounded-xl flex items-center justify-center shadow-md">
+                <Heart className="w-6 h-6 text-white" />
+              </div>
+              <div>
+                <h2 className="font-bold text-xl text-gray-800">EliBot</h2>
+                <p className="text-sm text-gray-500">Your Biblical Companion</p>
+              </div>
+            </div>
+          </SidebarHeader>
+          
+          <SidebarContent className="p-4">
+            <SidebarGroup>
+              <SidebarGroupContent>
+                <SidebarMenu>
+                  {navigationItems.map((item) => (
+                    <SidebarMenuItem key={item.title}>
+                      <SidebarMenuButton 
+                        asChild 
+                        className={`hover:bg-blue-50 hover:text-blue-700 transition-all duration-300 rounded-xl mb-2 text-base py-3 ${
+                          location.pathname === item.url ? 'bg-blue-50 text-blue-700 shadow-sm' : 'text-gray-600'
+                        }`}
+                      >
+                        <Link to={item.url} className="flex items-center gap-4 px-4 py-3">
+                          <item.icon className="w-5 h-5" />
+                          <span className="font-medium">{item.title}</span>
+                        </Link>
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  ))}
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+          </SidebarContent>
+
+          <SidebarFooter className="border-t border-blue-100 p-6">
+            <div className="text-center">
+              <p className="text-sm text-gray-500 italic">
+                "For I know the plans I have for you," declares the Lord
+              </p>
+              <p className="text-xs text-gray-400 mt-1">Jeremiah 29:11</p>
+            </div>
+          </SidebarFooter>
+        </Sidebar>
+
+        <main className="flex-1 flex flex-col">
+          <header className="bg-white/70 backdrop-blur-sm border-b border-blue-100 px-6 py-4 md:hidden">
+            <div className="flex items-center gap-4">
+              <SidebarTrigger className="hover:bg-blue-50 p-2 rounded-lg transition-colors duration-200" />
+              <h1 className="text-xl font-semibold text-gray-800">EliBot</h1>
+            </div>
+          </header>
+
+          <div className="flex-1 overflow-auto">
+            {children}
+          </div>
+        </main>
+      </div>
+    </SidebarProvider>
+  );
+}
